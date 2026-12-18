@@ -414,6 +414,61 @@ class MergeTest(unittest.TestCase):
         self.open_merge_on_a_both_edit()
         self.assertBothEditDeleteKept(self.a.sync())
 
+    def test_resume_keeps_a_delete_staged_before_a_failed_commit(self):
+        import orca_git_sync as ogs
+
+        self.open_merge_on_a_both_edit()
+        s = self.a.syncer
+        run = s.run
+
+        def fail_commit(name, *args, **kwargs):
+            if name == "commit":
+                raise ogs.GitError("commit stopped")
+            return run(name, *args, **kwargs)
+
+        s.run = fail_commit
+        self.assertIn("commit stopped", self.a.sync().error)
+        s.run = run
+        self.assertBothEditDeleteKept(self.a.sync())
+        self.assertFalse((s.git_dir / ogs.MERGE_DELETES).exists())
+
+    def test_a_preset_saved_again_after_a_failed_commit_is_kept(self):
+        import orca_git_sync as ogs
+
+        self.open_merge_on_a_both_edit()
+        s = self.a.syncer
+        run = s.run
+
+        def fail_commit(name, *args, **kwargs):
+            if name == "commit":
+                raise ogs.GitError("commit stopped")
+            return run(name, *args, **kwargs)
+
+        s.run = fail_commit
+        self.assertIn("commit stopped", self.a.sync().error)
+        s.run = run
+        (self.a.presets / "process" / "P.json").write_text(preset("process", "P", layer_height="0.5"))
+        r = self.a.sync()
+        self.assertClean(r)
+        self.assertEqual(r.deleted, [])
+        self.assertIn('"0.5"', remote_file(self.remote, "process/P.json"))
+        merged = subprocess.run(
+            ["git", "--git-dir", str(self.remote), "show", "main^{/presets: merge}:process/P.json"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertIn('"0.5"', merged.stdout, merged.stderr)
+        self.assertSettled()
+
+    def test_an_edited_copy_is_not_named_as_the_remote_version(self):
+        self.open_merge_on_a_repo_edit()
+        s = self.a.syncer
+        stale = s.write_copy("filament/PETG.json", preset("filament", "PETG", nozzle_temperature=["1"]).encode())
+        r = self.a.sync()
+        [(_, copy)] = r.deleted
+        self.assertNotEqual(copy, stale)
+        self.assertIn('"245"', (self.a.presets / copy).read_text())
+
     def test_resume_brings_back_a_preset_git_never_wrote(self):
         """Control: a missing preset the index does not hold as a conflict is the merge's to write."""
         base = preset("process", "Fine Draft", layer_height="0.2")

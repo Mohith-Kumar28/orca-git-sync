@@ -59,6 +59,7 @@ def sparse_patterns(subdirs=False):
 # Suffix for an edited leftover file moved out of git's way during a merge.
 ASIDE = ".ogs-aside"
 OWNED_ASIDES = "ogs-asides.json"
+MERGE_DELETES = "ogs-merge-deletes"
 UNMERGED = {"DD", "AU", "UD", "UA", "DU", "AA", "UU"}
 
 # Fixed argv per call, so the host grants each one once. URL, branch and
@@ -153,6 +154,27 @@ def credential_helper(system=None, exists=os.path.exists):
         return "libsecret"
     # No keyring helper: memory only, the token is asked again after a logout.
     return "cache --timeout=2592000"
+
+
+def same_copy(copy, theirs, new, old):
+    """True when copy is theirs as write_copy wrote it, with the name changed from old to new."""
+    if copy is None or theirs is None:
+        return False
+    if same_text(copy, theirs):
+        return True
+    try:
+        a, b = json.loads(copy), json.loads(theirs)
+    except ValueError:
+        return False
+    if not isinstance(a, dict) or not isinstance(b, dict):
+        return False
+    for key in ("name", "print_settings_id", "printer_settings_id"):
+        if a.get(key) == new:
+            a[key] = old
+    ids = a.get("filament_settings_id")
+    if isinstance(ids, list) and ids and ids[0] == new:
+        ids[0] = old
+    return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
 
 
 def shown(copy):
@@ -602,7 +624,9 @@ class Syncer:
             self.run(name, stdin=batch)
 
     def stage(self):
-        self.run_batched("add", [f":(literal){path}\0".encode() for path in self.changes()])
+        # A delete already staged has no path left for git add to match.
+        done = {e[3:] for e in self.status() if e[:2] == "D " and not os.path.lexists(self.work_tree / e[3:])}
+        self.run_batched("add", [f":(literal){path}\0".encode() for path in self.changes() if path not in done])
 
     def staged(self):
         """True when the index differs from HEAD on any path."""
@@ -759,17 +783,16 @@ class Syncer:
         tmp.write_bytes(data)
         os.replace(tmp, target)
 
-    @staticmethod
-    def fresh_copy(rel, fresh):
-        """A copy of rel among the paths this merge added, not one an older merge committed."""
+    def fresh_copy(self, rel, fresh, theirs):
+        """A copy of theirs among the paths this merge added, not one an older merge committed."""
         p = PurePosixPath(rel)
         start, end = f"{p.stem} (git conflict ", f"){p.suffix}"
-        found = sorted(
-            c
-            for c in fresh
-            if PurePosixPath(c).parent == p.parent and PurePosixPath(c).name.startswith(start) and c.endswith(end)
-        )
-        return found[0] if found else None
+        for c in sorted(fresh):
+            q = PurePosixPath(c)
+            if q.parent == p.parent and q.name.startswith(start) and c.endswith(end):
+                if same_copy(self.on_disk(c), theirs, q.stem, p.stem):
+                    return c
+        return None
 
     def write_copy(self, rel, data):
         # Repo paths use / on every OS, so the copy matches what git lists.
@@ -886,6 +909,11 @@ class Syncer:
             self.own_asides(self.owned_asides() - set(aside))
         return [p for p in changed if not same_text(local.get(p), both.get(p, b""))], resolved
 
+    def merge_deletes(self):
+        path = self.git_dir / MERGE_DELETES
+        text = path.read_text(encoding="utf-8", errors="replace") if path.exists() else ""
+        return {p for p in text.split("\n") if p}
+
     def finish_merge(self, found, resume):
         # Only regular preset files are written. Links, submodules and other paths go to take_remote.
         presets = {
@@ -895,6 +923,7 @@ class Syncer:
         }
         outside = {p: os.path.lexists(self.work_tree / p) for p in found if p not in presets}
         if not resume:
+            (self.git_dir / MERGE_DELETES).unlink(missing_ok=True)
             # -X ours never leaves conflict markers in a preset file. Orca
             # deletes a preset file it cannot parse.
             proc = self.run("merge", check=False)
@@ -907,6 +936,8 @@ class Syncer:
             # The merge leaves each preset it handles on disk or staged, so one missing was deleted while the
             # merge was open. Skip-worktree entries never show in status.
             conflicted = {e[3:] for e in entries if e[:2] in UNMERGED or e[1] == "D"}
+            # Staging hides such a delete from status, so it is kept on file until the merge commits.
+            conflicted |= self.merge_deletes() if resume else set()
             names = [oid for stages in presets.values() for _mode, oid in stages.values()]
             data = self.blobs(sorted(names))
             sides, disks = {}, {}
@@ -926,7 +957,7 @@ class Syncer:
                 ):
                     copy = None
                     if theirs is not None:
-                        copy = self.fresh_copy(path, fresh) or self.write_copy(path, theirs)
+                        copy = self.fresh_copy(path, fresh, theirs) or self.write_copy(path, theirs)
                     deleted.append((path, copy))
                     continue
                 # A file saved while the merge was open differs from all the merge left behind. Git's
@@ -940,7 +971,7 @@ class Syncer:
                 if not edited and keep is not None:
                     self.write(path, keep)
                 if theirs is not None and (ours is not None or edited):
-                    if not same_any(keep, theirs) and not self.fresh_copy(path, fresh):
+                    if not same_any(keep, theirs) and not self.fresh_copy(path, fresh, theirs):
                         resolved.append((path, self.write_copy(path, theirs)))
                 else:
                     resolved.append((path, None))
@@ -951,10 +982,13 @@ class Syncer:
                 if not existed and (self.work_tree / path).is_file():
                     (self.work_tree / path).unlink()
         if found or resume:
+            self.replace_text(self.git_dir / MERGE_DELETES, "".join(f"{p}\n" for p, _ in deleted))
             self.stage()
             if (self.git_dir / "MERGE_HEAD").exists() or self.staged():
                 title = "presets: merge, kept both versions" if resolved else "presets: merge"
                 self.run("commit", stdin=commit_message(title, lines))
+        if not (self.git_dir / "MERGE_HEAD").exists():
+            (self.git_dir / MERGE_DELETES).unlink(missing_ok=True)
         self.deleted += deleted
         return resolved
 
